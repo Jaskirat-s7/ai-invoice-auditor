@@ -43,7 +43,12 @@ class TranslationResult(BaseModel):
     )
 
 
-_TRANSLATOR_MODEL = os.environ.get("GROQ_BASE_MODEL", "llama-3.1-8b-instant")
+# Uses the REASON model, not the small BASE model, and that choice is load-bearing:
+# llama-3.1-8b-instant cannot emit a nested array through Groq's tool-call API.
+# Measured 9/9 failures with `/translation: expected array, but got string` —
+# it returns the array as a JSON *string*. llama-3.3-70b-versatile handles the
+# same schema correctly. See BENCHMARKS.md "Translation was silently broken".
+_TRANSLATOR_MODEL = os.environ.get("GROQ_REASON_MODEL", "llama-3.3-70b-versatile")
 
 # temperature=0: translating structured invoice rows is a deterministic
 # transformation, not a creative task. Sampling only adds variance to numbers
@@ -90,10 +95,16 @@ def translate(state):
 def translation(text) -> dict:
     """Translate line items and report confidence in a single LLM call.
 
-    Falls back to passing the source rows through untranslated with confidence
-    1.0 on any failure — matching the degradation behaviour of the previous
-    two-call version, so a translation outage still yields a processable
-    invoice rather than a failed one.
+    On failure the source rows pass through untranslated, but confidence is set
+    to 0.0, NOT 1.0.
+
+    This is a deliberate behaviour change. The previous version returned 1.0 on
+    the fallback path, and 1.0 is the sentinel meaning "source was already
+    English". A failed translation of a German invoice therefore scored as a
+    perfectly confident English one and sailed past the
+    `auto_approve_confidence_threshold` check in reporting_agent, auto-approving
+    an invoice nobody had translated. 0.0 routes it to manual review instead.
+    For a financial auditing tool, failing to a human is the safe direction.
     """
     prompt = f"{SYSTEM_PROMPT}\n\nInvoice line items:\n{text}"
     try:
@@ -112,6 +123,6 @@ def translation(text) -> dict:
         confidence = min(max(confidence, 0.0), 1.0)
         return {"translation": items, "translation_confidence": confidence}
     except Exception as e:
-        print(f"[translate] falling back to untranslated source: "
-              f"{type(e).__name__}: {e}")
-        return {"translation": text, "translation_confidence": 1.0}
+        print(f"[translate] FAILED, passing source through untranslated and "
+              f"flagging for review: {type(e).__name__}: {e}")
+        return {"translation": text, "translation_confidence": 0.0}

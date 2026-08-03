@@ -37,6 +37,12 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+try:  # load .env so GROQ_API_KEY is available without exporting it
+    from dotenv import load_dotenv
+    load_dotenv(REPO / ".env")
+except Exception:
+    pass
+
 INBOX = REPO / "inbox"
 RESULTS_DIR = REPO / "benchmarks"
 SOURCE_EXTS = (".pdf", ".png", ".jpg", ".jpeg", ".docx")
@@ -107,6 +113,52 @@ def run_parse_only(files: list[Path]) -> None:
             text = read_invoice(str(f))
         status = "ok" if not str(text).startswith(("Error:", "Error occurred:")) else "FAIL"
         print(f"  {f.name:<32} {status:<5} {len(text or '')} chars")
+
+
+def run_agents_only(files: list[Path]) -> None:
+    """Run the per-invoice agent stages directly, bypassing the graph.
+
+    `graph.py` builds a PostgresSaver at import, and `reporting.reporting()`
+    upserts to Supabase, so a full graph run needs a database that may not be
+    provisioned. This mode drives the same agent functions in the same order
+    with only GROQ_API_KEY, which covers every LLM stage in the per-invoice
+    pipeline. What it does NOT cover: checkpointing, the HITL interrupt, the
+    saver, and vector indexing — none of which make LLM calls.
+    """
+    from agents.extractor_agent import _structure_content
+    from agents.reporting_agent import (decide_recommendation,
+                                        generate_human_readable_report)
+    from agents.translator import translate
+    from agents.validation import validation
+    from graph_utils import instrumentation
+    from graph_utils.fetch_rules import fetch_rules
+    from graph_utils.readcontent import read_invoice
+
+    rules = fetch_rules("config/rules.yaml")
+
+    for f in files:
+        stem = f.stem
+        print(f"  {f.name} ...", flush=True)
+        t0 = time.perf_counter()
+        with instrumentation.invoice_scope(stem):
+            try:
+                text = read_invoice(str(f))
+                state = {"file_name": stem, "file_path": str(f),
+                         "invoice_json": _structure_content(text),
+                         "rules": rules}
+                translate(state)
+                validation(state)
+                system = decide_recommendation(state["invoice_json"], rules)
+                generate_human_readable_report(state["invoice_json"], system)
+                hdr = (state["invoice_json"].get("header") or {})
+                print(f"    {time.perf_counter() - t0:.2f}s  "
+                      f"vendor={hdr.get('vendor_id','')!r} "
+                      f"total={hdr.get('total_amount','')!r} "
+                      f"conf={state['invoice_json'].get('translation_confidence')} "
+                      f"rec={system.get('recommendation')}")
+            except Exception as e:
+                print(f"    FAILED after {time.perf_counter() - t0:.2f}s: "
+                      f"{type(e).__name__}: {e}")
 
 
 def run_full(files: list[Path]) -> None:
@@ -219,14 +271,16 @@ def print_summary(records: list[dict]) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--parse-only", action="store_true")
+    ap.add_argument("--agents-only", action="store_true",
+                    help="LLM stages without graph/Supabase; needs only GROQ_API_KEY")
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--label", default="baseline")
     args = ap.parse_args()
 
-    if not (args.parse_only or args.full):
-        ap.error("pick --parse-only or --full")
+    if not (args.parse_only or args.agents_only or args.full):
+        ap.error("pick --parse-only, --agents-only or --full")
 
-    mode = "full" if args.full else "parse-only"
+    mode = "full" if args.full else ("agents-only" if args.agents_only else "parse-only")
     files = fixtures()
     env = environment()
 
@@ -235,11 +289,12 @@ def main() -> int:
         print(f"  {k:<12} {v}")
     print(f"  fixtures     {len(files)}: {', '.join(f.name for f in files)}\n")
 
-    if args.full:
-        missing = [k for k in ("GROQ_API_KEY", "SUPABASE_DB_URL")
-                   if not os.environ.get(k)]
+    required = {"full": ("GROQ_API_KEY", "SUPABASE_DB_URL"),
+                "agents-only": ("GROQ_API_KEY",), "parse-only": ()}[mode]
+    if required:
+        missing = [k for k in required if not os.environ.get(k)]
         if missing:
-            print(f"ERROR: --full needs {', '.join(missing)} in the environment.")
+            print(f"ERROR: --{mode} needs {', '.join(missing)} in the environment.")
             print("       Copy .env.example to .env and fill it in.")
             return 2
 
@@ -249,6 +304,8 @@ def main() -> int:
     t0 = time.perf_counter()
     if args.full:
         run_full(files)
+    elif args.agents_only:
+        run_agents_only(files)
     else:
         run_parse_only(files)
     total = time.perf_counter() - t0

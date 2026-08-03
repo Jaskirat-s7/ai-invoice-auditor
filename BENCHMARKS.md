@@ -7,21 +7,25 @@ below can be traced back to individual calls.
 Reproduce with:
 
 ```
-.venv/bin/python scripts/benchmark.py --parse-only --label baseline-parse
-.venv/bin/python scripts/benchmark.py --full --label baseline-full
+.venv/bin/python scripts/benchmark.py --parse-only  --label baseline-parse
+.venv/bin/python scripts/benchmark.py --agents-only --label section3-agents
+.venv/bin/python scripts/benchmark.py --full        --label baseline-full
 ```
+
+`--parse-only` needs nothing. `--agents-only` needs `GROQ_API_KEY`. `--full`
+additionally needs `SUPABASE_DB_URL`.
 
 ---
 
 ## Baseline (v1.0-agentic)
 
-### Status: PARTIAL — parse stage measured, LLM stages NOT yet measured
+### Status: parse stage measured here; LLM stages measured in the Section 3 run below
 
-The document-parsing half of the pipeline is measured and recorded below. The
-LLM half is **not measured**, because running it requires credentials that are
-not present in this environment (`GROQ_API_KEY`, `SUPABASE_DB_URL`). No LLM
-timing, token, or round-trip figure is stated anywhere in this document until
-that run happens. See "Not yet measured" below.
+Note this baseline section records the *parse* half only. The LLM measurements
+live under "Section 3" because by the time credentials were available the
+round-trip reduction had already landed. A true pre-Section-3 LLM baseline (4
+calls per invoice) was never captured, so the 4→3 reduction is verified by call
+count in the raw records, not by a before/after timing comparison.
 
 ### Environment
 
@@ -98,20 +102,121 @@ been exercised through the full pipeline (that needs credentials).
 OCR probe checks on the three new scans recovered invoice number, total, and
 document-type keyword 3/3 on each.
 
-### Not yet measured (blocked on credentials)
+---
 
-Instrumentation is in place at all 9 LLM call sites and records
-compute/backoff/tokens/round-trips, but no run has produced data for:
+## Section 3 — round-trip reduction (measured)
 
-- per-stage LLM timings (extractor, translate.text, translate.confidence,
-  reporting.human_report)
-- compute vs. rate-limit-backoff split
-- round-trips and tokens per invoice
-- end-to-end per-invoice latency
+Run mode: `--agents-only`. Drives the same agent functions in the same order as
+the graph, but bypasses `graph.py` (which builds a `PostgresSaver` at import)
+and `reporting.reporting()` (which upserts to Supabase). Covers every LLM stage
+in the per-invoice pipeline; does **not** cover checkpointing, the HITL
+interrupt, the saver, or vector indexing — none of which make LLM calls.
 
-`--full` requires `GROQ_API_KEY` and `SUPABASE_DB_URL`. `graph.py` constructs a
-`PostgresSaver` at module import, so the graph cannot even be imported without
-the latter.
+Date 2026-08-03, git `155d227`+fix, Apple M4 10-core, 10 fixtures, Groq
+`llama-3.3-70b-versatile`.
+
+### Round-trips per invoice: 4 → 3
+
+| | before | after |
+|---|---:|---:|
+| Groq calls per invoice | 4 | 3 |
+| of which translation | 2 | 1 |
+
+Confirmed in the raw records: 9 of 10 invoices show exactly 3 round-trips.
+`INV_ES_009_scan` shows 2 because it is a single-total receipt with no line
+items, so translation is skipped entirely — that path was already 3 and is now 2.
+
+### Per-stage timings
+
+| Stage | n | mean | median | max | tokens |
+|---|---:|---:|---:|---:|---:|
+| extractor | 10 | 1.76 s | 0.71 s | 4.74 s | 9,613 |
+| translate.text | 9 | 1.41 s | 0.53 s | 3.70 s | 6,448 |
+| reporting.human_report | 10 | 1.27 s | 0.64 s | 3.55 s | 4,300 |
+
+End-to-end per invoice: **mean 4.38 s**, median 1.81 s. Total corpus 44.9 s.
+Mean and median differ by 2.4× — the distribution is skewed by a few slow
+calls, so the mean is not a typical invoice. Median is the more honest figure.
+
+### Backoff: zero observed
+
+`backoff_s` is **0.000 across all 29 LLM calls**. No rate limiting occurred at
+this volume (10 invoices, sequential, free tier). The compute/backoff split
+instrumentation is correct — verified arithmetically — but on this workload it
+had nothing to separate.
+
+This matters for the Section 5 claim. The premise "the pipeline is
+provider-quota-bound, so naive concurrency multiplies 429s" is **not yet
+demonstrated**. It is plausible under concurrency, but at sequential volume the
+quota was never hit. A token-bucket bullet claiming it "made concurrency
+viable" needs a measured 429 rate to stand on. That measurement does not exist
+yet.
+
+---
+
+## Translation was silently broken — before *and* after the first fix attempt
+
+The most important finding of this run, and it is a correctness bug, not a
+performance one.
+
+**Before (2-call, free-text JSON + regex).** The old translator asked for JSON
+in prose and recovered it with `re.search(r"\[.*\]|\{.*\}", res, re.S)`. That
+is flaky: it parsed a 1-item list 3/3 times but failed on a 2-item list, where
+the greedy span picked up malformed text. On failure it silently returned the
+**source rows untranslated**.
+
+**After the first fix attempt (1-call structured output on `llama-3.1-8b-instant`).**
+Worse — **9/9 calls failed**, every one with:
+
+```
+tool call validation failed: parameters for tool TranslationResult
+did not match schema: errors: [`/translation`: expected array, but got string]
+```
+
+The 8b model returns the array as a JSON *string*. Every invoice fell through
+to the untranslated fallback.
+
+**The compounding bug.** The fallback set `translation_confidence = 1.0`, and
+1.0 is the sentinel for "source was already English". So a German invoice that
+was never translated scored as a perfectly confident English one, passed the
+`auto_approve_confidence_threshold` check in `reporting_agent`, and could be
+**auto-approved untranslated**. The failure was invisible in the output.
+
+**Fix.** Route translation through `llama-3.3-70b-versatile`, which handles the
+nested-array schema correctly, and set the fallback confidence to **0.0** so a
+failed translation routes to manual review instead of auto-approval.
+
+**Verified after fix** — 9/9 translations succeed, 6,448 tokens recorded:
+
+| Fixture | Source → English | Confidence |
+|---|---|---|
+| `INV_ES_003.pdf` | "Cardboard boxes", "Adhesive labels" | 0.9 |
+| `INV_DE_004.pdf` | "Transport boxes", "Safety vests" | 0.8 |
+| `INV_DE_007.docx` | "Container transport Hamburg-Bremen", "Customs clearance", "Storage 14 days" | 0.8 |
+
+Quantities, unit prices and totals unchanged in every row.
+
+**How to state this on a resume.** Not "optimised translation" — the honest
+version is that consolidating two calls into one schema-validated call *exposed
+a silent failure that free-text JSON parsing had been hiding*, including an
+auto-approval path for untranslated invoices. That is a better story than the
+round-trip count, and it is defensible because the failure mode is reproducible.
+
+---
+
+## What the numbers say about the caching plan
+
+Parse cost per invoice: 0.011–0.196 s. End-to-end median per invoice: 1.81 s.
+So document parsing — including Tesseract OCR — is roughly **1–10% of
+per-invoice wall clock**, and the LLM calls are the other ~90%.
+
+An OCR cache-aside layer, even at a 100% hit rate on a re-run, can therefore
+remove at most ~0.2 s from a ~1.8 s median invoice. That is real but small, and
+it is **not** "the highest-value cache in the repo" — caching the three
+temperature-0 LLM calls is worth roughly an order of magnitude more.
+
+Recording this before building the cache, because the plan's stated premise was
+the opposite and the measurement does not support it.
 
 ---
 
