@@ -10,204 +10,217 @@ pinned: false
 
 # AI Invoice Auditor
 
-An end-to-end **multi-agent AI system** that ingests invoices (PDF, DOCX, scanned images), extracts structured data, validates it against configurable business rules, flags discrepancies for human review, and answers natural-language questions about processed invoices via a RAG chatbot.
-
-Built with **LangGraph**, **LangChain**, **Groq (Llama 3.3 70B)**, **Chroma**, **Supabase (Postgres + Storage)**, **FastAPI**, and **Next.js**.
-
----
-
-## Features
-
-- **Multi-agent pipeline** orchestrated with LangGraph — 6 specialised agents collaborate on each invoice
-- **Human-in-the-loop** — workflow pauses on low-confidence/ambiguous invoices and resumes after approval/rejection from the dashboard
-- **Multi-modal ingestion** — native parsing for PDF, DOCX, and scanned images (Tesseract OCR)
-- **Multi-language support** — built-in translation agent handles English, German, Spanish invoices
-- **Rules engine** — business rules (tolerances, accepted currencies, validation policies) driven by `config/rules.yaml`, decoupled from code
-- **Mock ERP integration** — simulates enterprise lookups for PO/vendor reconciliation
-- **RAG chatbot** — FAISS + sentence-transformers embeddings let users query processed invoices in natural language
-- **Stateful & resumable** — LangGraph Postgres checkpointer (Supabase) survives restarts and supports human-review interrupts
-- **Cloud storage** — invoice blobs in Supabase Storage, structured reports in Postgres `reports` table; no filesystem persistence required
-- **FastAPI backend + Next.js frontend** — typed REST API consumed by an App Router dashboard
+A multi-agent system that ingests invoices (PDF, DOCX, scanned images), extracts
+structured data with schema-validated LLM outputs, translates non-English line
+items, validates against configurable business rules, pauses for human review
+when confidence is low, and answers natural-language questions about processed
+invoices over a vector index. Built on LangGraph, LangChain, Groq (Llama 3.3
+70B), ChromaDB, Supabase (Postgres + Storage), FastAPI and Next.js, with a Redis
+cache-aside layer and Arq workers for the asynchronous ingest path.
 
 ---
 
 ## Architecture
 
 ```
-                ┌─────────────────────────┐         ┌──────────────────────────┐
-                │  Next.js (App Router)   │  HTTP   │  FastAPI (api/server.py) │
-                │  /, /invoices/[name],   │ ──────► │  /process /invoices …    │
-                │  /chat                  │         │  /chat /upload           │
-                └─────────────────────────┘         └────────────┬─────────────┘
-                                                                 │
-                                                                 ▼
-Inbox  ──►  Extractor ──►  Translator ──►  Validator ──►  Reporter ──►  Router
-                                                                          │
-                                          ┌───────────────────────────────┤
-                                          ▼                               ▼
-                                 Human Review (interrupt)            Auto Approve / Reject
-                                          │                               │
-                                          └──────────────►  Saver  ◄──────┘
-                                                              │
-                                                              ▼
-                                                 JSON report + FAISS index
+   Next.js dashboard                FastAPI (api/server.py)
+   /, /invoices/[name], /chat  ──►  /process  /invoices  /chat  /upload
+                                     │                    │
+                    ┌────────────────┘                    └──────────────┐
+                    ▼                                                    ▼
+        ┌───────────────────────┐                          ┌──────────────────────┐
+        │  LangGraph pipeline   │                          │  Agentic RAG chat    │
+        │  extractor            │                          │  retrieve → generate │
+        │    → translate        │                          │       → reflect      │
+        │    → validation       │                          └──────────┬───────────┘
+        │    → reporting        │                                     │
+        │    → [human review]   │◄── HITL interrupt                   ▼
+        │    → final saver      │                              ChromaDB vectors
+        └───────────┬───────────┘
+                    │
+   ┌────────────────┼─────────────────┬──────────────────┐
+   ▼                ▼                 ▼                  ▼
+ Redis          Supabase          Supabase           Arq workers
+ cache +        Postgres          Storage            (async ingest,
+ locks +        (reports,         (invoice           retries, DLQ)
+ token bucket   checkpoints)      blobs)
 ```
 
-**Agents**
+---
 
-| Agent | Role |
+## Agent pipeline
+
+- **Six-node LangGraph DAG** — `extractor → translate → validation → reporting →
+  {human | final}`. A strictly linear chain: every node consumes the previous
+  node's state write.
+- **Human-in-the-loop** — `reporting` routes low-confidence or discrepant
+  invoices to an `interrupt()` node. State is checkpointed to Postgres, so the
+  pause survives a redeploy and resumes on approve/reject from the dashboard.
+- **Schema-validated structured outputs** — extraction and translation use
+  Pydantic models via `with_structured_output(method="function_calling")`, so
+  the model is constrained to a schema instead of emitting free-form JSON.
+- **Guardrails** — regex-based PII redaction and prompt-injection filtering on
+  chat input and output (`api/guardrails.py`).
+- **Agentic RAG** — a second LangGraph subgraph (`retrieve → generate →
+  reflect`) over ChromaDB, plus a generative-UI tool registry the model calls to
+  render invoice cards, vendor stats and anomalies.
+- **MCP server** — `mcp_server.py` exposes the same tools to any MCP client
+  (Claude Desktop, Cursor) as a thin wrapper over the HTTP API.
+- **Rules engine** — tolerances, accepted currencies, required fields and the
+  auto-approval threshold live in `config/rules.yaml`, decoupled from code.
+
+## Infrastructure
+
+- **Accept-and-poll API** — `POST /invoices` persists, enqueues and returns
+  `202 + job_id`; `GET /invoices/jobs/{job_id}` reports status. The original
+  synchronous `POST /upload` + `POST /process` path still works unchanged.
+- **Arq workers** — async end to end over the Redis already present, with
+  exponential-backoff retries, a max-attempts ceiling, and a bounded dead-letter
+  list so a poison document is inspectable rather than silently dropped.
+- **Cache-aside** (`cache.py`) — OCR keyed on file content hash (TTL 7d) and
+  temperature-0 LLM calls keyed on prompt hash (TTL 24h). Never read-through: a
+  Redis outage makes every lookup a miss and every write a no-op, so the
+  pipeline degrades to its uncached speed rather than erroring.
+- **Shared token bucket** — denominated in **tokens** per minute, because Groq
+  enforces quota as TPM rather than RPM. Estimates cost before the call and
+  reconciles against real usage after. Fails open.
+- **Distributed locks** — per-invoice `SET NX PX`, released only via a Lua
+  compare-and-delete, so an expired lock now held by another worker is never
+  deleted by its previous holder.
+- **Idempotency** — `SET idem:{action}:{request_id} NX EX 86400` on
+  approve/reject, so a replayed decision does not resume a graph interrupt twice.
+- **Bounded concurrency** — across invoices, not inside the DAG. Both graphs are
+  linear chains, so there is nothing within one invoice to overlap.
+- **Docker Compose** — `api`, `worker`, `redis`, `postgres`, with worker replicas
+  configurable for benchmarking.
+
+---
+
+## Benchmarks
+
+10 fixtures, Apple M4, Groq free tier. Full detail, raw JSONL/CSV and method
+notes in [BENCHMARKS.md](BENCHMARKS.md).
+
+| Result | Measured |
 |---|---|
-| Extractor | OCR + LLM extraction of header & line items into structured JSON |
-| Translator | Detects language, translates non-English invoices |
-| Validator | Field/data-type checks + business validation against ERP using `rules.yaml` |
-| Reporter | Generates discrepancy summary + recommendation (approve/reject/manual review) |
-| Human Review | LangGraph `interrupt` — pauses graph, awaits dashboard decision |
-| Saver | Persists final report, indexes content into FAISS for the chatbot |
+| Groq round-trips per invoice | 4 → **3** |
+| Warm re-run of the corpus | 44.85 s → **0.69 s**, 29 → 0 LLM calls, 20,375 → 0 tokens |
+| Request latency, 202 vs synchronous | ~0.1 ms p50 vs **1.81 s** median |
+| Concurrency, 1 → 4 workers | **No speedup** — see below |
+
+Two results that did **not** go the way the plan assumed, kept here rather than
+buried:
+
+- **Concurrency does not help.** The workload is token-quota-bound. The corpus
+  costs 20,348 tokens against a 12,000 TPM ceiling, so it cannot complete faster
+  than ~102 s of quota time at any worker count. Four workers *appeared* 2.5×
+  faster only because they silently failed 47% of LLM calls with 429s. Only the
+  sequential run completed all 10 invoices.
+- **The cache win is a re-run win.** The 65× figure is the same corpus processed
+  twice. Hit rate on genuinely new invoices is ~0. The defensible claim is
+  "eliminates redundant recomputation on reprocessing", not "65× faster".
+
+A correctness bug found by measuring: translation was silently failing and
+falling back to untranslated text with `confidence = 1.0` — the sentinel for
+"already English" — which let untranslated foreign invoices pass the
+auto-approval threshold. Fixed; see BENCHMARKS.md.
 
 ---
 
-## Tech Stack
-
-- **Orchestration:** LangGraph, LangChain
-- **LLMs:** Groq — `llama-3.3-70b-versatile` (reasoning), `llama-3.1-8b-instant` (utility)
-- **Embeddings / RAG:** sentence-transformers (`all-MiniLM-L6-v2`), Chroma (Cloud or local)
-- **OCR & Parsing:** Tesseract, pypdf, python-docx, Pillow
-- **State + Blobs:** Supabase Postgres (LangGraph checkpoints + `reports` table) and Supabase Storage (PDF/DOCX/image blobs)
-- **Backend API:** FastAPI + Uvicorn
-- **Frontend:** Next.js 14 (App Router), TypeScript, Tailwind CSS
-- **Config:** YAML rules file
-
----
-
-## Quick Start
-
-### Prerequisites
-- Python 3.11+
-- Node.js 18+
-- System packages: `tesseract-ocr`, `poppler-utils`
-  - macOS: `brew install tesseract poppler`
-  - Ubuntu: `sudo apt install tesseract-ocr poppler-utils`
-
-### Backend (FastAPI)
+## Quickstart
 
 ```bash
-git clone https://github.com/<your-username>/ai-invoice-auditor.git
+git clone https://github.com/Jaskirat-s7/ai-invoice-auditor.git
 cd ai-invoice-auditor
-
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-
+python3.11 -m venv .venv && .venv/bin/pip install -r requirements.txt
 cp .env.example .env
-# add your GROQ_API_KEY (free from https://console.groq.com/keys)
-# add your Supabase credentials — see "Supabase setup" below
-
-# One-time: migrate any pre-existing local reports/PDFs into Supabase.
-python -m scripts.migrate_to_supabase
-
-uvicorn api.server:app --reload --port 8000
 ```
 
-API available at http://localhost:8000 (interactive docs at http://localhost:8000/docs).
+Fill in `GROQ_API_KEY` and the Supabase credentials. Tesseract is required for
+the OCR path (`brew install tesseract`, or `apt-get install tesseract-ocr`).
 
-### Frontend (Next.js)
+Run the whole stack:
 
 ```bash
-cd web
-cp .env.local.example .env.local
-npm install
-npm run dev
+docker compose up --build
 ```
 
-Open http://localhost:3000. Upload an invoice via the UI (it lands in the Supabase Storage `invoices` bucket under `inbox/`), click **Process New Invoices**, then review reports or open the QA chat.
+Or the API alone against a local Redis:
+
+```bash
+redis-server --daemonize yes --maxmemory-policy allkeys-lru
+.venv/bin/uvicorn api.server:app --reload --port 8000
+```
+
+Frontend:
+
+```bash
+cd web && npm install && npm run dev
+```
+
+Tests (Redis-backed tests skip cleanly if Redis is not running):
+
+```bash
+.venv/bin/python -m pytest
+```
+
+Benchmarks:
+
+```bash
+.venv/bin/python scripts/benchmark.py --agents-only --label my-run
+```
 
 ---
 
-## Supabase setup
+## Versions
 
-1. Create a free Supabase project at https://supabase.com.
-2. In the SQL Editor, run:
-   ```sql
-   create table reports (
-     file_name      text primary key,
-     report         jsonb not null,
-     vendor         text,
-     total          numeric,
-     currency       text,
-     invoice_date   date,
-     status         text,
-     recommendation text,
-     flags          jsonb,
-     processed_at   timestamptz default now(),
-     updated_at     timestamptz default now()
-   );
-   create index reports_vendor_idx on reports (vendor);
-   create index reports_status_idx on reports (status);
-   create index reports_date_idx   on reports (invoice_date);
-   create index reports_flags_gin  on reports using gin (flags);
-
-   create table processed_files (
-     file_name text primary key,
-     added_at  timestamptz default now()
-   );
-   ```
-3. **Storage → New bucket** → name it `invoices`, set to **Private**.
-4. **Connect → Session pooler URI** → paste into `SUPABASE_DB_URL` (use a DB password with no special characters).
-5. Drop `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` from **Project Settings → API** into `.env`.
-
-LangGraph's `PostgresSaver` will create its own checkpoint tables automatically on first run.
+| Tag | Contents |
+|---|---|
+| [v1.0-agentic](https://github.com/Jaskirat-s7/ai-invoice-auditor/tree/v1.0-agentic) | The agent pipeline alone — 6-node LangGraph DAG, HITL with Postgres checkpointing, agentic RAG over ChromaDB, MCP server. No caching, no queue, no distributed coordination. |
+| [v2.0-distributed](https://github.com/Jaskirat-s7/ai-invoice-auditor/tree/v2.0-distributed) | Adds the infrastructure layer — Redis cache-aside, Arq workers, shared token bucket, distributed locks, idempotency, Docker Compose, a pytest suite, and the measured benchmarks above. |
 
 ---
 
-## API
+## Project layout
 
-| Method | Path | Description |
+```
+├── api/                  # FastAPI app (server.py), Supabase db/storage, guardrails
+├── web/                  # Next.js frontend (App Router)
+├── graph.py              # LangGraph workflow definition + Postgres checkpointer
+├── agents/               # extractor, translator, validation, reporting, saver, rag_agents/
+├── graph_utils/          # parsing, OCR, embeddings, mailbox, LLM gateway, instrumentation
+├── cache.py              # Redis cache-aside, token bucket, locks, idempotency
+├── jobs.py               # Arq worker, bounded-concurrency batch runner, DLQ
+├── scripts/              # benchmark harness, fixture generator, Supabase migration
+├── tests/                # pytest suite
+├── benchmarks/           # raw JSONL/CSV results + environment capture
+├── config/rules.yaml     # Business rules
+├── inbox/                # Sample invoice fixtures
+└── docDB/                # Local ChromaDB vector store (when not using Chroma Cloud)
+```
+
+---
+
+## Configuration
+
+| Variable | Default | Purpose |
 |---|---|---|
-| POST | `/process` | Drain the Storage `inbox/` through the LangGraph pipeline |
-| POST | `/upload` | Multipart upload an invoice into the Storage `inbox/` |
-| GET  | `/invoices` | List processed invoice reports from Postgres (summaries) |
-| GET  | `/invoices/{name}` | Full JSON report from Postgres |
-| GET  | `/invoices/{name}/file` | Stream the original blob from Storage |
-| POST | `/invoices/{name}/decision` | Resume a paused HITL run with `{ status, remarks }` |
-| POST | `/chat` | Ask a question — runs the RAG sub-graph against Chroma |
-
----
-
-## Project Structure
-
-```
-.
-├── api/                    # FastAPI app (server.py)
-├── web/                    # Next.js frontend (App Router)
-├── graph.py                # LangGraph workflow definition
-├── agents/                 # Extractor, translator, validator, reporter, saver, RAG
-├── graph_utils/            # OCR, parsing, embeddings, mailbox, LLM gateway
-├── config/rules.yaml       # Business rules (tolerances, currencies, policies)
-├── inbox/                  # Drop invoices here for processing
-├── outputs/reports/        # Generated JSON reports
-├── docDB/                  # FAISS vector index
-├── mock_erp/               # Mock ERP system
-└── data/ERP_mockdata/      # Sample ERP records
-```
-
----
-
-## Configurable Business Rules
-
-`config/rules.yaml` controls validation without code changes:
-
-- Required header & line-item fields
-- Data type expectations
-- Price / quantity / tax tolerance thresholds
-- Accepted currencies and symbol → ISO mapping
-- Policies (e.g. missing field → flag, invalid currency → reject)
-- Auto-approval confidence threshold
+| `GROQ_API_KEY` | — | Required |
+| `GROQ_REASON_MODEL` | `llama-3.3-70b-versatile` | Extraction, translation, reporting, chat |
+| `SUPABASE_DB_URL` | — | Required; LangGraph Postgres checkpointer |
+| `REDIS_URL` | `redis://localhost:6379/0` | Cache, locks, queue |
+| `CACHE_ENABLED` | `1` | Set `0` to bypass the cache entirely |
+| `GROQ_TPM_LIMIT` | `0` | Shared tokens-per-minute ceiling; `0` disables |
+| `PROCESS_CONCURRENCY` | `4` | Invoices processed in parallel by `/process` |
+| `CHECKPOINT_POOL_SIZE` | `10` | Postgres connection pool for concurrent graph runs |
+| `ARQ_MAX_TRIES` | `3` | Retries before a job goes to the dead-letter list |
 
 ---
 
 ## Deployment
 
-- **Backend:** any container host with system access for `tesseract` + `poppler` (Render, Railway, Fly.io). Expose port 8000.
+- **Backend:** any container host with system access for `tesseract` and
+  `poppler` (Render, Railway, Fly.io). Expose port 8000.
 - **Frontend:** Vercel — set `NEXT_PUBLIC_API_URL` to the deployed API URL.
 
 ---
