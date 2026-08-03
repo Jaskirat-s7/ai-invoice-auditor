@@ -1,0 +1,9 @@
+{
+  "sender": "facturation@transeuro-fret.fr",
+  "subject": "Facture INV-3008 pour PO-3008",
+  "received_timestamp": "2025-05-06T08:40:00Z",
+  "language": "fr",
+  "attachments": [
+    "INV_FR_008_scan.png"
+  ]
+}

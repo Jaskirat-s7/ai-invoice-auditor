@@ -1,6 +1,6 @@
 from docx import Document
 
-## required python-docx==1.2.0
+## required python-docx==1.1.2 (matches requirements.txt)
 
 def extract_docx_content(file_path:str)->str:
     """

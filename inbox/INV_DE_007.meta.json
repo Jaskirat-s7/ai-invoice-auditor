@@ -1,0 +1,9 @@
+{
+  "sender": "buchhaltung@hafenlogistik.de",
+  "subject": "Rechnung INV-2007 für PO-2007",
+  "received_timestamp": "2025-04-18T10:15:00Z",
+  "language": "de",
+  "attachments": [
+    "INV_DE_007.docx"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "sender": "accounts@northgatefreight.co.uk",
+  "subject": "Invoice INV-5010 for PO-5010",
+  "received_timestamp": "2025-06-02T09:20:00Z",
+  "language": "en",
+  "attachments": [
+    "INV_EN_010_scan.png"
+  ]
+}

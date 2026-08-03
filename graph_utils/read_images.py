@@ -2,7 +2,7 @@ from PIL import Image
 import pytesseract
 
 ## required pytesseract==0.3.13
-## Pillow==11.3.0
+## Pillow==11.0.0 (matches requirements.txt)
 
 def extract_text_from_image(image_path:str)->str:
     """
