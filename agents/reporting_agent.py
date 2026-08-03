@@ -101,7 +101,10 @@ def decide_recommendation(invoice: dict, rules: dict) -> dict:
 
 
 def generate_human_readable_report(invoice: dict, system_report: dict) -> str:
-    llm = LLM_Gateway("reason")
+    # temperature=0: this summary is a deterministic restatement of fields we
+    # already computed, not creative writing. Sampling buys nothing and makes
+    # the output uncacheable.
+    llm = LLM_Gateway("reason", temperature=0)
     prompt = f"""
     Role: You generate concise financial-document summaries in natural language.
     Write a 2-3 line plain-English summary describing this invoice and why it

@@ -44,6 +44,12 @@ def _font(size: int):
 
 def _meta(stem: str, sender: str, subject: str, ts: str, lang: str,
           attachment: str) -> None:
+    """Write the email sidecar.
+
+    `stem` must be the source filename minus its extension, including any
+    `_scan` suffix — `mailbox_utils.poll()` derives the sidecar name that way,
+    so `INV_X_scan.png` needs `INV_X_scan.meta.json`, not `INV_X.meta.json`.
+    """
     (INBOX / f"{stem}.meta.json").write_text(json.dumps({
         "sender": sender,
         "subject": subject,
@@ -148,7 +154,7 @@ def make_scans() -> list[Path]:
         ("", 10),
         ("Montant total: 1055.50 EUR", 22),
     ])
-    _meta("INV_FR_008", "facturation@transeuro-fret.fr",
+    _meta("INV_FR_008_scan", "facturation@transeuro-fret.fr",
           "Facture INV-3008 pour PO-3008", "2025-05-06T08:40:00Z", "fr",
           "INV_FR_008_scan.png")
     out.append(p)
@@ -169,7 +175,7 @@ def make_scans() -> list[Path]:
         ("TOTAL: 742.30 EUR", 24),
         ("Gracias por su confianza.", 18),
     ], width=760)
-    _meta("INV_ES_009", "cobros@almacenesdelsur.es",
+    _meta("INV_ES_009_scan", "cobros@almacenesdelsur.es",
           "Recibo INV-4009", "2025-05-22T14:05:00Z", "es",
           "INV_ES_009_scan.png")
     out.append(p)
@@ -192,7 +198,7 @@ def make_scans() -> list[Path]:
         ("", 8),
         ("Total Due: 1087.50 GBP", 20),
     ], width=880)
-    _meta("INV_EN_010", "accounts@northgatefreight.co.uk",
+    _meta("INV_EN_010_scan", "accounts@northgatefreight.co.uk",
           "Invoice INV-5010 for PO-5010", "2025-06-02T09:20:00Z", "en",
           "INV_EN_010_scan.png")
     out.append(p)

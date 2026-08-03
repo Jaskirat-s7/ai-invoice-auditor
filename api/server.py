@@ -3,6 +3,7 @@ import os
 import re
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -15,6 +16,7 @@ os.environ.setdefault("CHROMA_TELEMETRY", "False")
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -56,10 +58,22 @@ llm = ChatGroq(
 )
 embedding_model = get_embedding_model()
 
-app = FastAPI(title="AI Invoice Auditor API")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Startup/shutdown hook.
+
+    Replaces the deprecated `@app.on_event("startup")`, removed in newer
+    Starlette. The bootstrap itself is synchronous and can be slow (it may
+    embed the whole corpus), so it runs in a worker thread rather than
+    blocking the event loop while the app comes up.
+    """
+    await run_in_threadpool(_bootstrap_index)
+    yield
 
 
-@app.on_event("startup")
+app = FastAPI(title="AI Invoice Auditor API", lifespan=lifespan)
+
+
 def _bootstrap_index():
     """Build Chroma index from existing reports on first boot so chat is live immediately.
 
