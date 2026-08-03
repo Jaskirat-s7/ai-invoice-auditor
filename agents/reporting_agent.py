@@ -114,7 +114,7 @@ def generate_human_readable_report(invoice: dict, system_report: dict) -> str:
     Output:
     """
     try:
-        return llm.invoke(prompt).strip()
+        return llm.invoke(prompt, stage="reporting.human_report").strip()
     except Exception as e:
         rec = system_report.get("recommendation", REC_MANUAL)
         reasons = system_report.get("reasons") or []

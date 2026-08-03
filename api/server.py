@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -26,8 +27,9 @@ from api import guardrails
 from api import storage as supastorage
 from graph import app as graph_app
 from graph import resumer
-from graph_utils import mailbox_utils
+from graph_utils import instrumentation, mailbox_utils
 from graph_utils.embeddings import get_embedding_model
+from graph_utils.instrumentation import timed_llm_invoke
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from langchain_groq import ChatGroq
@@ -46,8 +48,9 @@ PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
 DOC_DB_DIR.mkdir(parents=True, exist_ok=True)
 ERRORS_DIR.mkdir(parents=True, exist_ok=True)
 
+_CHAT_MODEL = os.environ.get("GROQ_REASON_MODEL", "llama-3.3-70b-versatile")
 llm = ChatGroq(
-    model=os.environ.get("GROQ_REASON_MODEL", "llama-3.3-70b-versatile"),
+    model=_CHAT_MODEL,
     temperature=0.5,
     api_key=os.environ.get("GROQ_API_KEY"),
 )
@@ -578,14 +581,15 @@ def process_inbox():
         try:
             if err_path.exists():
                 err_path.unlink()
-            result_state = graph_app.invoke(
-                {
-                    "file_path": file_path,
-                    "metadata_path": metadata_path,
-                    "file_name": file_name,
-                },
-                config={"configurable": {"thread_id": file_name}},
-            )
+            with instrumentation.invoice_scope(file_name):
+                result_state = graph_app.invoke(
+                    {
+                        "file_path": file_path,
+                        "metadata_path": metadata_path,
+                        "file_name": file_name,
+                    },
+                    config={"configurable": {"thread_id": file_name}},
+                )
             processed += 1
             # Auto-finalized (no human-review pause) → move to processed/.
             final_status = _canon_status((result_state or {}).get("status"))
@@ -1100,7 +1104,8 @@ def chat(body: ChatBody):
             "Use markdown with tables when listing.\n\n"
             f"## query\n{body.query}\n\n## invoices\n{content}"
         )
-        resp = llm.invoke(prompt).content
+        resp = timed_llm_invoke(llm, prompt, "chat.aggregate",
+                                model=_CHAT_MODEL, temperature=0.5).content
         return {"response": resp, "reviewed_response": {}}
     res = rag_chat(query=body.query, llm=llm, db=db)
     return {
@@ -1581,7 +1586,9 @@ def chat_stream(body: ChatBody):
             llm_with_tools = llm.bind_tools(tool_specs)
             tool_calls: list = []
             try:
-                ai_msg = llm_with_tools.invoke(planner_prompt)
+                ai_msg = timed_llm_invoke(llm_with_tools, planner_prompt,
+                                          "chat.planner", model=_CHAT_MODEL,
+                                          temperature=0.5)
                 tool_calls = getattr(ai_msg, "tool_calls", None) or []
             except Exception as e:
                 # Groq tool-call parser failed. Continue without tools; the
@@ -1640,10 +1647,21 @@ def chat_stream(body: ChatBody):
             # streaming feels live but multi-token patterns still get caught).
             full: list[str] = []
             buf = ""
+            # Streaming timing: record total wall time and time-to-first-token
+            # separately. Usage metadata, when Groq sends it, rides on the final
+            # chunk, so accumulate from every chunk and keep the last non-zero.
+            _t0 = time.perf_counter()
+            _ttft = 0.0
+            _usage = (0, 0, 0)
             for chunk in llm.stream(synth_prompt):
+                u = instrumentation.extract_token_usage(chunk)
+                if any(u):
+                    _usage = u
                 token = getattr(chunk, "content", "") or ""
                 if not token:
                     continue
+                if not _ttft:
+                    _ttft = time.perf_counter() - _t0
                 buf += token
                 # Flush once buffer has whitespace at the end (token boundary).
                 if buf and buf[-1] in " \n\t.,;:!?":
@@ -1655,6 +1673,12 @@ def chat_stream(body: ChatBody):
                 safe = guardrails.guard_output(buf).text
                 full.append(safe)
                 yield f"event: token\ndata: {json.dumps(safe)}\n\n"
+            instrumentation.record_llm(
+                "chat.synthesis", model=_CHAT_MODEL, temperature=0.5,
+                wall_s=time.perf_counter() - _t0,
+                prompt_tokens=_usage[0], completion_tokens=_usage[1],
+                total_tokens=_usage[2],
+            )
 
             yield f"event: followups\ndata: {json.dumps(_suggest_followups(safe_query, used_kinds))}\n\n"
             # Note: self-scored "answer relevancy" was removed — an LLM grading

@@ -1,5 +1,9 @@
+import time
+
 from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import PromptTemplate
+
+from graph_utils.instrumentation import record_llm
 
 def print_response(x):
     # print(x)
@@ -29,7 +33,17 @@ strictly return the output in json format and follow the bellow output json temp
  """
     prompt = PromptTemplate.from_template(template= template)
     chain=prompt | llm  | (lambda x: print_response(x)) | JsonOutputParser()
-    res = chain.invoke({"query": query, "content": content, "response":response})
+    # Timed at the chain level: the JsonOutputParser consumes the AIMessage, so
+    # token usage is not recoverable here without restructuring the chain.
+    # Wall time is still the useful number for this stage.
+    _t0 = time.perf_counter()
+    try:
+        res = chain.invoke({"query": query, "content": content, "response":response})
+    except Exception as _e:
+        record_llm("rag.reflection", wall_s=time.perf_counter() - _t0,
+                   ok=False, error=f"{type(_e).__name__}: {_e}")
+        raise
+    record_llm("rag.reflection", wall_s=time.perf_counter() - _t0)
     try:
         confidence = res.get("confidence_score", None)
         ground = res.get("groundness_score", None)

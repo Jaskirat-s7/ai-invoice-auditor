@@ -38,7 +38,7 @@ def translation(text)->dict:
 
 
     llm = LLM_Gateway("AA")
-    res = llm.invoke(prompt)
+    res = llm.invoke(prompt, stage="translate.text")
     res_dict = {}
     try:
         match = re.search(r"\[.*\]|\{.*\}", res, re.S)
@@ -58,7 +58,7 @@ def translation(text)->dict:
     Translated text
     {res}
     """
-    result = llm.invoke(prompt2)
+    result = llm.invoke(prompt2, stage="translate.confidence")
     try:
         m = re.search(r"[0-9]*\.?[0-9]+", result)
         confidence_score = float(m.group(0)) if m else 1.0

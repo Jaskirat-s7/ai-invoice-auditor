@@ -1,5 +1,7 @@
 # from langchain_core.prompts import PromptTemplate
 
+from graph_utils.instrumentation import timed_llm_invoke
+
 def generate_node(state):
     query = state["query"]
     content = state["content"]
@@ -23,7 +25,7 @@ def generate_node(state):
 
     # prompt = PromtTemplate.from_template(template=template)
 
-    res = llm.invoke(prompt)
+    res = timed_llm_invoke(llm, prompt, "rag.generate")
     
     state["response"] = res.content
 

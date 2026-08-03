@@ -1,0 +1,7 @@
+kind,invoice,stage,branch,model,temperature,wall_s,compute_s,backoff_s,attempts,prompt_tokens,completion_tokens,total_tokens,bytes_in,chars_out,ok,error
+parse,INV_DE_004,,pdf,,,0.013023125000472646,,,,,,,24529,549,True,
+parse,INV_EN_001,,pdf,,,0.013109707997500664,,,,,,,71725,578,True,
+parse,INV_EN_002,,pdf,,,0.0074497919995337725,,,,,,,23109,241,True,
+parse,INV_EN_005_scan,,png,,,0.43461979199855705,,,,,,,35428,213,True,
+parse,INV_EN_006_malformed,,pdf,,,0.008836125001835171,,,,,,,24196,415,True,
+parse,INV_ES_003,,pdf,,,0.009805707999475999,,,,,,,25218,526,True,

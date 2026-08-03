@@ -21,6 +21,7 @@ from typing import List
 from pydantic import BaseModel, Field
 from langchain_groq import ChatGroq
 
+from graph_utils.instrumentation import timed_llm_invoke
 from graph_utils.readcontent import read_invoice
 
 
@@ -66,17 +67,26 @@ class InvoiceExtraction(BaseModel):
 # ---------- LLM (reused across calls so we don't re-handshake every invoice) -
 
 
+_EXTRACTOR_MODEL = os.environ.get("GROQ_REASON_MODEL", "llama-3.3-70b-versatile")
+
 _extractor_llm = ChatGroq(
-    model=os.environ.get("GROQ_REASON_MODEL", "llama-3.3-70b-versatile"),
+    model=_EXTRACTOR_MODEL,
     temperature=0,
     api_key=os.environ.get("GROQ_API_KEY"),
 )
 # `method="function_calling"` routes through Groq's tool-call API which is the
 # most reliable structured-output mode for Llama 3.3 — the model is constrained
 # to emit JSON arguments matching our Pydantic schema.
+#
+# `include_raw=True` returns {"raw": AIMessage, "parsed": InvoiceExtraction,
+# "parsing_error": ...} instead of the bare model. We need the raw AIMessage
+# because token usage lives in its `usage_metadata` — a bare Pydantic result
+# carries no usage information, which would leave the single most expensive
+# call in the pipeline invisible to token accounting.
 _extractor_structured = _extractor_llm.with_structured_output(
     InvoiceExtraction,
     method="function_calling",
+    include_raw=True,
 )
 
 
@@ -128,9 +138,25 @@ def _structure_content(text: str) -> dict:
     """
     prompt = f"{SYSTEM_PROMPT}\n\nDocument:\n{text}"
     try:
-        result: InvoiceExtraction = _extractor_structured.invoke(prompt)
+        envelope = timed_llm_invoke(
+            _extractor_structured, prompt, "extractor",
+            model=_EXTRACTOR_MODEL, temperature=0,
+        )
     except Exception as e:
         # Surface a clean failure for the saver to log against the file.
         raise ValueError(f"Extractor schema validation failed: {e}") from e
+
+    # include_raw=True → dict envelope. Unwrap back to the Pydantic model so
+    # this function's contract (returns a plain dict) is unchanged.
+    if isinstance(envelope, dict):
+        if envelope.get("parsing_error"):
+            raise ValueError(
+                f"Extractor schema validation failed: {envelope['parsing_error']}"
+            )
+        result = envelope.get("parsed")
+    else:
+        result = envelope
+    if result is None:
+        raise ValueError("Extractor returned no parsed result")
     # `.model_dump()` → plain dict in canonical key order; defaults applied.
     return result.model_dump()
