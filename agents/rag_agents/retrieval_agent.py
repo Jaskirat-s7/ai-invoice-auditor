@@ -1,54 +1,34 @@
-from langchain.tools import tool
-from langgraph.prebuilt import ToolNode
+"""Retrieval node — fetch the invoice chunks most relevant to the query.
+
+For an invoice chatbot we (almost) always want to retrieve, so there is no
+need to spend an extra LLM round-trip asking the model to "decide" whether to
+call a retrieval tool. We just run the vector similarity search directly.
+
+Contract (unchanged): reads state["query"] + state["db"], writes state["content"].
+"""
+
 
 def retrieval_node(state):
-    """
-    retrive the similar top 3 documents and return the state
+    """Semantic-search the vector store for the top-k relevant chunks.
 
     Args:
-    - state: Rag subgraph state
+        state: RAG subgraph state (needs "query" and "db").
 
-    Return:
-    - state
+    Returns:
+        state, with "content" set to the retrieved text (or a no-match note).
     """
     query = state["query"]
     db = state["db"]
-    llm = state["llm"]
 
-    @tool
-    def retrieve(query:str)->list:
-        """
-        database to retrive the information about invoices
-        """
-        documents=db.similarity_search(query,k=5)
+    docs = db.similarity_search(query, k=5)
 
-        return documents
-
-    tools = [retrieve]
-
-    llm_with_tools = llm.bind_tools(tools)
-    prompt = f"""
-    You are a database retrieval agent, your goal is to retrive the content from the database if the query is about to invoice details, if the database retrival is not requred then respond with ##"This is a generic query, please answer polite" ##
-
-    you need to call the retrieve function if the query needs retrieval
-
-    ## query : {query}
-    """
-    tool_res = llm_with_tools.invoke(prompt)
-    # print(tool_res)
-    tool_node = ToolNode(tools, handle_tool_errors=True)
-
-    documents = tool_node.invoke({"messages" : [tool_res]})
-    # data=""
-    # for doc in documents:
-    #     data += "\n\n" + str(doc.metadata)+ "\n" + doc.page_content
-    # print(len(documents["messages"]))
-    # print(documents)
-    if len(documents["messages"]) > 0:
-        res = documents.get("messages")[0].content
+    if docs:
+        # Include metadata (vendor / file name) so generation can cite sources.
+        content = "\n\n".join(
+            f"{doc.metadata}\n{doc.page_content}" for doc in docs
+        )
     else:
-        res = "This is a generic query, please answer polite"
-        
-    state["content"] = res
+        content = "No relevant invoices found."
 
+    state["content"] = content
     return state
