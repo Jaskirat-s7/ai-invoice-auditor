@@ -43,3 +43,10 @@ web/.next
 web/out
 web/next-env.d.ts
 web/tsconfig.tsbuildinfo
+
+# Test / runtime artifacts
+.coverage
+coverage.xml
+htmlcov/
+.pytest_cache/
+dump.rdb
