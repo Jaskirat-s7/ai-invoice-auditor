@@ -115,7 +115,7 @@ def run_parse_only(files: list[Path]) -> None:
         print(f"  {f.name:<32} {status:<5} {len(text or '')} chars")
 
 
-def run_agents_only(files: list[Path]) -> None:
+def run_agents_only(files: list[Path], concurrency: int = 1) -> None:
     """Run the per-invoice agent stages directly, bypassing the graph.
 
     `graph.py` builds a PostgresSaver at import, and `reporting.reporting()`
@@ -136,9 +136,8 @@ def run_agents_only(files: list[Path]) -> None:
 
     rules = fetch_rules("config/rules.yaml")
 
-    for f in files:
+    def one(f: Path):
         stem = f.stem
-        print(f"  {f.name} ...", flush=True)
         t0 = time.perf_counter()
         with instrumentation.invoice_scope(stem):
             try:
@@ -151,14 +150,21 @@ def run_agents_only(files: list[Path]) -> None:
                 system = decide_recommendation(state["invoice_json"], rules)
                 generate_human_readable_report(state["invoice_json"], system)
                 hdr = (state["invoice_json"].get("header") or {})
-                print(f"    {time.perf_counter() - t0:.2f}s  "
-                      f"vendor={hdr.get('vendor_id','')!r} "
-                      f"total={hdr.get('total_amount','')!r} "
-                      f"conf={state['invoice_json'].get('translation_confidence')} "
-                      f"rec={system.get('recommendation')}")
+                return (f"  {f.name:<28} {time.perf_counter() - t0:6.2f}s  "
+                        f"vendor={hdr.get('vendor_id','')!r} "
+                        f"rec={system.get('recommendation')}")
             except Exception as e:
-                print(f"    FAILED after {time.perf_counter() - t0:.2f}s: "
-                      f"{type(e).__name__}: {e}")
+                return (f"  {f.name:<28} FAILED after "
+                        f"{time.perf_counter() - t0:.2f}s: {type(e).__name__}: {e}")
+
+    if concurrency <= 1:
+        for f in files:
+            print(one(f), flush=True)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            for line in pool.map(one, files):
+                print(line, flush=True)
 
 
 def run_full(files: list[Path]) -> None:
@@ -275,6 +281,8 @@ def main() -> int:
                     help="LLM stages without graph/Supabase; needs only GROQ_API_KEY")
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--label", default="baseline")
+    ap.add_argument("--concurrency", type=int, default=1,
+                    help="invoices processed in parallel (agents-only mode)")
     args = ap.parse_args()
 
     if not (args.parse_only or args.agents_only or args.full):
@@ -287,7 +295,10 @@ def main() -> int:
     print(f"=== benchmark: {args.label} ({mode}) ===")
     for k, v in env.items():
         print(f"  {k:<12} {v}")
-    print(f"  fixtures     {len(files)}: {', '.join(f.name for f in files)}\n")
+    print(f"  fixtures     {len(files)}")
+    print(f"  concurrency  {args.concurrency}")
+    print(f"  cache        {'on' if os.environ.get('CACHE_ENABLED','1') not in {'0','false','no'} else 'off'}")
+    print(f"  groq_rpm     {os.environ.get('GROQ_RPM_LIMIT','0')}\n")
 
     required = {"full": ("GROQ_API_KEY", "SUPABASE_DB_URL"),
                 "agents-only": ("GROQ_API_KEY",), "parse-only": ()}[mode]
@@ -305,7 +316,7 @@ def main() -> int:
     if args.full:
         run_full(files)
     elif args.agents_only:
-        run_agents_only(files)
+        run_agents_only(files, concurrency=args.concurrency)
     else:
         run_parse_only(files)
     total = time.perf_counter() - t0

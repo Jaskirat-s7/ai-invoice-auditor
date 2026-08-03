@@ -219,19 +219,55 @@ def timed_llm_invoke(llm: Any, prompt: Any, stage: str, *,
     have no internal retry loop, so `backoff_s` is 0 by construction and
     `compute_s == wall_s`.
     """
+    # Shared quota gate before the call. Waiting here is recorded as
+    # backoff_s, not compute_s: it is time spent respecting a provider limit,
+    # not time our code spent working.
+    limiter_wait = 0.0
+    est = 0
+    try:
+        import cache
+        tpm = _groq_tpm()
+        if tpm > 0:
+            est = cache.estimate_tokens(str(prompt))
+            limiter_wait = cache.acquire_tokens("groq_tpm", tpm, est)
+    except Exception:
+        limiter_wait = 0.0
+
     t0 = time.perf_counter()
     try:
         resp = llm.invoke(prompt)
     except Exception as e:
         record_llm(stage, model=model, temperature=temperature,
-                   wall_s=time.perf_counter() - t0, ok=False,
+                   wall_s=time.perf_counter() - t0 + limiter_wait,
+                   backoff_s=limiter_wait, ok=False,
                    error=f"{type(e).__name__}: {e}")
         raise
-    wall = time.perf_counter() - t0
+    wall = time.perf_counter() - t0 + limiter_wait
     p, c, t = extract_token_usage(resp)
+    if est and t:
+        try:
+            import cache
+            cache.reconcile_tokens("groq_tpm", est, t)
+        except Exception:
+            pass
     record_llm(stage, model=model, temperature=temperature, wall_s=wall,
-               prompt_tokens=p, completion_tokens=c, total_tokens=t)
+               backoff_s=limiter_wait, prompt_tokens=p, completion_tokens=c,
+               total_tokens=t)
     return resp
+
+
+def _groq_tpm() -> int:
+    """Tokens-per-minute ceiling for the shared Groq bucket.
+
+    Groq enforces on-demand quota in tokens per minute, so the bucket is
+    denominated in tokens rather than requests. 0 disables the limiter, which
+    is the default: the correct ceiling depends on the account tier, and
+    guessing one would silently throttle a paid account.
+    """
+    try:
+        return int(os.environ.get("GROQ_TPM_LIMIT", "0"))
+    except ValueError:
+        return 0
 
 
 def summarize(records: Optional[list[dict]] = None) -> dict:

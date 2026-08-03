@@ -299,6 +299,222 @@ def _release_lock(c, lock_key: str, token: bytes) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Shared rate limiter (token bucket over a fixed per-minute window)
+# ---------------------------------------------------------------------------
+
+class RateLimitTimeout(Exception):
+    """Raised when a caller waited past its deadline for quota."""
+
+
+def _minute_bucket_key(name: str) -> str:
+    return f"ratelimit:v1:{name}:{int(time.time() // 60)}"
+
+
+def try_acquire(name: str, limit: int) -> bool:
+    """Consume one unit from this minute's bucket. True if allowed.
+
+    `INCR` then `EXPIRE` on a key that embeds the current minute. The counter
+    is shared across every process pointing at the same Redis, so N workers
+    cooperate on one provider quota instead of each assuming it owns the whole
+    thing — which is exactly how naive concurrency turns into a 429 storm.
+
+    This is a fixed window, not a sliding one or a leaky bucket. The tradeoff
+    is a known burst edge: up to 2*limit calls can pass in the 2 ms around a
+    minute boundary. Accepted deliberately — it costs one round-trip instead of
+    the sorted-set bookkeeping a sliding window needs, and provider quotas are
+    themselves usually per-minute, so the window lines up with what we are
+    actually protecting.
+
+    Fails **open**: if Redis is unreachable we allow the call. A limiter that
+    blocks all work when its bookkeeping store is down has converted a
+    degraded optimisation into an outage.
+    """
+    if limit <= 0:
+        return True
+    c = _get_client()
+    if c is None:
+        return True
+    key = _minute_bucket_key(name)
+    try:
+        pipe = c.pipeline()
+        pipe.incr(key)
+        pipe.expire(key, 120)  # outlive the window so a clock skew cannot orphan it
+        used, _ = pipe.execute()
+        return int(used) <= limit
+    except Exception:
+        STATS.bump("errors")
+        return True
+
+
+def acquire(name: str, limit: int, timeout: float = 60.0) -> float:
+    """Block until quota is available. Returns seconds spent waiting.
+
+    The wait is reported so a benchmark can separate limiter-induced waiting
+    from provider-induced backoff — otherwise the limiter would look like it
+    was making things slower when it is in fact preventing 429s.
+    """
+    if limit <= 0:
+        return 0.0
+    waited = 0.0
+    deadline = time.time() + timeout
+    while True:
+        if try_acquire(name, limit):
+            return waited
+        if time.time() >= deadline:
+            raise RateLimitTimeout(
+                f"waited {waited:.1f}s for {name} quota (limit {limit}/min)"
+            )
+        # Sleep to the top of the next minute rather than spinning: the bucket
+        # cannot free up before then, so polling sooner only burns round-trips.
+        nap = min(max(60 - (time.time() % 60), 0.05), 1.0)
+        time.sleep(nap)
+        waited += nap
+
+
+def try_acquire_tokens(name: str, limit: int, cost: int) -> bool:
+    """Reserve `cost` units from this minute's bucket. True if within budget.
+
+    Groq's on-demand quota is enforced in **tokens per minute**, not requests
+    per minute — the observed 429 reads:
+
+        Rate limit reached ... on tokens per minute (TPM):
+        Limit 12000, Used 11322, Requested 1026
+
+    A request-counting limiter is therefore the wrong unit: three small calls
+    and three large ones consume wildly different quota while counting the
+    same. This reserves an *estimated* token cost up front and
+    `reconcile_tokens()` corrects it once real usage is known.
+    """
+    if limit <= 0:
+        return True
+    c = _get_client()
+    if c is None:
+        return True
+    key = _minute_bucket_key(name)
+    try:
+        pipe = c.pipeline()
+        pipe.incrby(key, max(int(cost), 0))
+        pipe.expire(key, 120)
+        used, _ = pipe.execute()
+        if int(used) <= limit:
+            return True
+        # Over budget — give the reservation back so a rejected caller does
+        # not permanently consume quota it never spent.
+        try:
+            c.incrby(key, -max(int(cost), 0))
+        except Exception:
+            pass
+        return False
+    except Exception:
+        STATS.bump("errors")
+        return True
+
+
+def reconcile_tokens(name: str, estimated: int, actual: int) -> None:
+    """Adjust the bucket once the real token count is known.
+
+    Estimates drift; without reconciliation the bucket slowly desynchronises
+    from the provider's own accounting and the limiter either throttles too
+    early or stops protecting anything.
+    """
+    delta = int(actual) - int(estimated)
+    if delta == 0:
+        return
+    c = _get_client()
+    if c is None:
+        return
+    try:
+        c.incrby(_minute_bucket_key(name), delta)
+    except Exception:
+        STATS.bump("errors")
+
+
+def estimate_tokens(prompt: str, expected_output: int = 400) -> int:
+    """Rough pre-call token estimate: ~4 chars per token, plus headroom.
+
+    Deliberately crude — an exact tokenizer would cost more than it saves, and
+    `reconcile_tokens()` corrects the error immediately afterwards. Biased
+    slightly high so the limiter errs toward throttling rather than toward
+    blowing the quota.
+    """
+    return max(len(prompt) // 4, 1) + expected_output
+
+
+def acquire_tokens(name: str, limit: int, cost: int, timeout: float = 90.0) -> float:
+    """Block until `cost` tokens fit in the bucket. Returns seconds waited."""
+    if limit <= 0:
+        return 0.0
+    waited = 0.0
+    deadline = time.time() + timeout
+    while True:
+        if try_acquire_tokens(name, limit, cost):
+            return waited
+        if time.time() >= deadline:
+            raise RateLimitTimeout(
+                f"waited {waited:.1f}s for {name} token quota "
+                f"(limit {limit}/min, need {cost})"
+            )
+        nap = min(max(60 - (time.time() % 60), 0.05), 1.0)
+        time.sleep(nap)
+        waited += nap
+
+
+def bucket_usage(name: str) -> int:
+    c = _get_client()
+    if c is None:
+        return 0
+    try:
+        v = c.get(_minute_bucket_key(name))
+        return int(v) if v else 0
+    except Exception:
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# Distributed per-resource lock
+# ---------------------------------------------------------------------------
+
+def acquire_lock(resource: str, ttl_ms: int = 300_000) -> Optional[str]:
+    """`SET lock:{resource} {uuid} NX PX ttl`. Returns the token, or None.
+
+    The token is the caller's proof of ownership; `release_lock` deletes the
+    key only if the stored value still matches. Without that check, a worker
+    whose lock had already expired could delete a lock a *different* worker
+    has since acquired, letting two workers process one invoice concurrently.
+    """
+    c = _get_client()
+    if c is None:
+        # No Redis means no coordination is possible. Returning a token lets
+        # single-worker deployments keep working rather than deadlocking.
+        return uuid.uuid4().hex
+    token = uuid.uuid4().hex
+    try:
+        if c.set(f"lock:{resource}", token.encode(), nx=True, px=ttl_ms):
+            return token
+        return None
+    except Exception:
+        STATS.bump("errors")
+        return uuid.uuid4().hex
+
+
+def release_lock(resource: str, token: str) -> bool:
+    """Release only if we still hold it. Atomic compare-and-delete via Lua."""
+    c = _get_client()
+    if c is None or not token:
+        return False
+    try:
+        res = c.eval(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+            "return redis.call('del', KEYS[1]) else return 0 end",
+            1, f"lock:{resource}", token.encode(),
+        )
+        return bool(res)
+    except Exception:
+        STATS.bump("errors")
+        return False
+
+
+# ---------------------------------------------------------------------------
 # Idempotency (used by approve/reject in Section 5)
 # ---------------------------------------------------------------------------
 

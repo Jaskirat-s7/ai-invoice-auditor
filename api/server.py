@@ -30,6 +30,7 @@ from api import storage as supastorage
 from graph import app as graph_app
 from graph import resumer
 import cache
+import jobs
 from graph_utils import instrumentation, mailbox_utils
 from graph_utils.embeddings import get_embedding_model
 from graph_utils.instrumentation import timed_llm_invoke
@@ -125,6 +126,10 @@ app.add_middleware(
 class DecisionBody(BaseModel):
     status: str
     remarks: str = ""
+    # Client-supplied de-duplication token. A retried request (double-click,
+    # network retry, at-least-once queue delivery) carrying the same
+    # request_id is acknowledged without re-running the resume.
+    request_id: Optional[str] = None
 
 
 class ChatBody(BaseModel):
@@ -514,6 +519,12 @@ def submit_decision(name: str, body: DecisionBody):
     invoice_name = name[: name.rfind(".")] if name.endswith(".json") else name
     if invoice_name.startswith("RE_"):
         invoice_name = invoice_name[3:]
+    # Idempotency: SET idem:{action}:{request_id} NX EX 86400. Resuming a
+    # LangGraph interrupt twice would push the invoice through the saver twice
+    # and emit a duplicate decision; this makes a replayed request a no-op.
+    if body.request_id:
+        if not cache.claim_idempotency(decided, body.request_id):
+            return {"ok": True, "status": decided, "duplicate": True}
     try:
         # Resumer passes status straight back into state; saver normalizes.
         resumer(name=invoice_name, status=decided, remarks=body.remarks)
@@ -571,11 +582,22 @@ def _move_to_processed(stem: str) -> None:
 
 
 @app.post("/process")
-def process_inbox():
+def process_inbox(concurrency: int | None = None):
+    """Drain the inbox with bounded concurrency across invoices.
+
+    The parallelism is across invoices, not inside the DAG — both graphs are
+    strictly linear chains, so there is nothing within one invoice to overlap.
+    Each invoice runs under a distributed per-invoice lock (jobs.process_one)
+    so two workers cannot process the same file, and every LLM call passes
+    through the shared token bucket so N workers cooperate on one Groq quota.
+
+    `concurrency=1` reproduces the original sequential behaviour exactly.
+    """
     target = "inbox"
     processed = 0
     errors: list[str] = []
     failed: list[str] = []
+    pending: list[tuple[str, str, str]] = []
     seen: set[str] = set()
     MAX_ITERS = int(os.environ.get("MAX_PROCESS_ITERS", "50"))
     iters = 0
@@ -596,20 +618,8 @@ def process_inbox():
         try:
             if err_path.exists():
                 err_path.unlink()
-            with instrumentation.invoice_scope(file_name):
-                result_state = graph_app.invoke(
-                    {
-                        "file_path": file_path,
-                        "metadata_path": metadata_path,
-                        "file_name": file_name,
-                    },
-                    config={"configurable": {"thread_id": file_name}},
-                )
-            processed += 1
-            # Auto-finalized (no human-review pause) → move to processed/.
-            final_status = _canon_status((result_state or {}).get("status"))
-            if final_status in FINAL_STATUSES:
-                _move_to_processed(file_name)
+            pending.append((file_name, file_path, metadata_path))
+            continue
         except Exception as e:
             msg = f"{type(e).__name__}: {e}"
             errors.append(f"{fname}: {msg}")
@@ -632,6 +642,40 @@ def process_inbox():
     except Exception:
         pass
 
+    # ---- run the collected invoices with bounded concurrency ----
+    def _runner(fp: str, mp: str, fn: str):
+        def _go():
+            with instrumentation.invoice_scope(fn):
+                return graph_app.invoke(
+                    {"file_path": fp, "metadata_path": mp, "file_name": fn},
+                    config={"configurable": {"thread_id": fn}},
+                )
+        return _go
+
+    n_workers = concurrency if concurrency is not None else jobs.DEFAULT_CONCURRENCY
+    outcomes = jobs.run_batch(
+        [(fn, _runner(fp, mp, fn)) for fn, fp, mp in pending],
+        concurrency=n_workers,
+    )
+    for out in outcomes:
+        fn = out.get("file", "")
+        if out.get("status") == "ok":
+            processed += 1
+            state = out.get("result") or {}
+            if _canon_status(state.get("status")) in FINAL_STATUSES:
+                _move_to_processed(fn)
+        elif out.get("status") == "duplicate":
+            errors.append(f"{fn}: skipped, already being processed")
+        else:
+            msg = out.get("error", "unknown error")
+            errors.append(f"{fn}: {msg}")
+            failed.append(fn)
+            try:
+                (ERRORS_DIR / f"{fn}.json").write_text(
+                    json.dumps({"file": fn, "error": msg}), encoding="utf-8")
+            except Exception:
+                pass
+
     for fname in failed:
         try:
             mailbox_utils.unmark(fname)
@@ -645,6 +689,7 @@ def process_inbox():
         "indexed": indexed,
         "truncated": truncated,
         "max_iters": MAX_ITERS,
+        "concurrency": n_workers,
     }
 
 
@@ -770,6 +815,68 @@ def process_inbox_stream():
         yield evt("done", {})
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@app.post("/invoices", status_code=202)
+async def enqueue_invoice(file: UploadFile = File(...)):
+    """Accept an invoice, persist it, enqueue it, return 202 + job_id.
+
+    The synchronous POST /upload + POST /process path is untouched and still
+    works. This is the additive async path: the client gets an immediate
+    acknowledgement and polls GET /invoices/jobs/{job_id} instead of holding a
+    connection open for the whole pipeline.
+    """
+    allowed = {".pdf", ".docx", ".png", ".jpg", ".jpeg"}
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in allowed:
+        raise HTTPException(400, f"Unsupported file type: {ext}")
+    name = file.filename or f"upload{ext}"
+    data = await file.read()
+    media_by_ext = {
+        ".pdf": "application/pdf", ".png": "image/png",
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }
+    supastorage.upload(supastorage.inbox_path(name), data,
+                       content_type=media_by_ext.get(ext, "application/octet-stream"))
+    try:
+        mailbox_utils.unmark(name)
+    except Exception:
+        pass
+    supadb.delete_report(name)
+
+    stem = name[: name.rfind(".")] if "." in name else name
+    job_id = uuid.uuid4().hex
+    jobs.put_job(jobs.JobRecord(job_id=job_id, status="queued",
+                                file_name=stem, created_at=time.time()))
+    try:
+        from arq.connections import create_pool
+        redis = await create_pool(jobs.WorkerSettings.redis_settings())
+        await redis.enqueue_job("process_invoice_task", stem,
+                                f"inbox/{name}", "", _job_id=job_id)
+    except Exception as e:
+        # Queue unreachable: say so rather than returning a job_id that will
+        # never progress.
+        jobs.put_job(jobs.JobRecord(job_id=job_id, status="failed",
+                                    file_name=stem,
+                                    error=f"enqueue failed: {e}",
+                                    created_at=time.time()))
+        raise HTTPException(503, f"Queue unavailable: {e}")
+    return {"job_id": job_id, "status": "queued", "file_name": stem}
+
+
+@app.get("/invoices/jobs/{job_id}")
+def get_job_status(job_id: str):
+    rec = jobs.get_job(job_id)
+    if rec is None:
+        raise HTTPException(404, "Unknown job_id (or expired)")
+    return rec
+
+
+@app.get("/jobs/dead-letter")
+def list_dead_letters(limit: int = 50):
+    """Jobs that exhausted their retries. Inspectable, not silently dropped."""
+    return {"items": jobs.dead_letters(limit)}
 
 
 # ---------- Chroma index (single writer, per-report vector IDs) ----------

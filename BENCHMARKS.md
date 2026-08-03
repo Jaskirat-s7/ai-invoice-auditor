@@ -264,6 +264,78 @@ client never constructed), which is how the cold numbers above were isolated.
 
 ---
 
+## Section 5 — concurrency and the token bucket (measured; result is negative)
+
+Cache disabled for all three runs so this measures the pipeline, not the cache.
+10 fixtures, Apple M4, Groq free tier (`on_demand`).
+
+| Run | Wall clock | LLM calls | Failed | 429s | Limiter wait | Tokens spent |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 worker, no limiter | 43.78 s | 29 | 0 | 0 | 0.0 s | 20,348 |
+| 4 workers, no limiter | **17.64 s** | 15 | 7 | 7 | 0.0 s | 5,052 |
+| 4 workers, 12k TPM bucket | 73.67 s | 26 | 4 | 4 | 7.0 s | 15,356 |
+
+### The 17.64 s is not a speedup. It is dropped work.
+
+4 workers without a limiter looks 2.5× faster than sequential. It is not — it
+**failed 7 of 15 LLM calls** and spent 5,052 tokens against sequential's
+20,348. It finished early because it did roughly a quarter of the work and
+threw 429s for the rest. Reporting that 2.5× as a throughput number would be
+the single most misleading figure in this whole document.
+
+Only the **1-worker run completed all 10 invoices successfully.**
+
+### The limiter reduced 429s but made wall clock worse
+
+7 → 4 rate-limit failures, and it still did not eliminate them. Wall clock went
+to 73.67 s — worse than sequential.
+
+### Why: the workload is quota-bound, and sequential already saturates the quota
+
+The observed limit is **tokens per minute, not requests**:
+
+```
+Rate limit reached for model `llama-3.3-70b-versatile` ... service tier
+`on_demand` on tokens per minute (TPM): Limit 12000, Used 11322, Requested 1026
+```
+
+The corpus costs **20,348 tokens**. The budget is **12,000 tokens per minute**.
+So processing all 10 invoices *cannot* take less than ~102 s of quota time
+regardless of worker count. Sequential processing paces itself naturally under
+that ceiling and never trips it. Adding workers cannot create quota; it only
+changes whether you discover the ceiling as a wait or as a 429.
+
+### What this means for the resume bullet
+
+The claim "a shared token bucket made concurrency viable" is **not supported by
+this measurement** and should not be used. What is supported:
+
+> Instrumented the pipeline and found it token-quota-bound rather than
+> latency-bound: at 12k TPM a 20k-token corpus cannot go faster than ~102 s
+> regardless of worker count. Naive 4-way concurrency appeared 2.5× faster but
+> was silently failing 47% of LLM calls with 429s. Concurrency was the wrong
+> lever; caching deterministic calls was the right one.
+
+That is a stronger story than a fake speedup, and it is defensible because
+every number in it is in `benchmarks/conc-*.jsonl`.
+
+### Known limitations of the limiter as built
+
+- The bucket is a **fixed one-minute window**, not sliding, so up to 2× the
+  budget can pass around a minute boundary.
+- The pre-call token estimate is `len(prompt)/4 + 400`, corrected by
+  `reconcile_tokens()` after the call. Between reservation and reconciliation
+  concurrent callers can collectively over-commit, which is why 4 × 429s
+  survived rather than 0.
+- Our minute window is not aligned with Groq's, so the two can disagree at the
+  boundary even when our accounting is exactly right.
+
+Making this airtight needs a sliding window and a reservation held across the
+call. It was not built because the measurement above says the limiter is not
+the lever that matters here.
+
+---
+
 ## What the numbers say about the caching plan
 
 Parse cost per invoice: 0.011–0.196 s. End-to-end median per invoice: 1.81 s.

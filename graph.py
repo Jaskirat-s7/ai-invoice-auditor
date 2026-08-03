@@ -21,8 +21,33 @@ if not _DB_URL:
         "Copy .env.example to .env and fill in Supabase credentials."
     )
 
-_checkpoint_cm = PostgresSaver.from_conn_string(_DB_URL)
-checkpointer = _checkpoint_cm.__enter__()  # held for the process lifetime
+# Concurrent graph runs need a connection *pool*, not the single connection
+# `from_conn_string` hands out. With one shared connection, N worker threads
+# invoking the graph would interleave statements on the same psycopg session
+# and corrupt each other's transactions.
+#
+# Distinct thread_ids are the other half of the requirement, and filename
+# keying already provides them (see api/server.py and jobs.py) — two workers
+# never write the same checkpoint thread because they never hold the same
+# invoice lock.
+_POOL_SIZE = int(os.environ.get("CHECKPOINT_POOL_SIZE", "10"))
+
+try:
+    from psycopg_pool import ConnectionPool
+
+    _pool = ConnectionPool(
+        conninfo=_DB_URL,
+        max_size=_POOL_SIZE,
+        # autocommit is required by PostgresSaver: it manages its own
+        # transaction boundaries and a pooled connection in an implicit
+        # transaction would hold locks across checkpoint writes.
+        kwargs={"autocommit": True, "prepare_threshold": 0},
+        open=True,
+    )
+    checkpointer = PostgresSaver(_pool)
+except Exception:  # pragma: no cover - fallback for older psycopg_pool
+    _checkpoint_cm = PostgresSaver.from_conn_string(_DB_URL)
+    checkpointer = _checkpoint_cm.__enter__()  # held for the process lifetime
 checkpointer.setup()
 
 

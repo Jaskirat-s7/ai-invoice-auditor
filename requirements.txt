@@ -28,3 +28,4 @@ pdfplumber==0.11.4
 PyYAML==6.0.2
 apscheduler==3.10.4
 redis==5.2.1
+arq==0.26.3
