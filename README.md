@@ -219,9 +219,45 @@ Benchmarks:
 
 ## Deployment
 
-- **Backend:** any container host with system access for `tesseract` and
-  `poppler` (Render, Railway, Fly.io). Expose port 8000.
-- **Frontend:** Vercel — set `NEXT_PUBLIC_API_URL` to the deployed API URL.
+| Layer | Host | Notes |
+|---|---|---|
+| Backend API | HuggingFace Spaces (Docker) | Free tier, 16 GB RAM |
+| Frontend | Vercel | Set `NEXT_PUBLIC_API_URL` to the Space URL |
+| Postgres + Storage | Supabase | Free tier |
+| Redis | Upstash | Free tier, `rediss://` TLS |
+| LLM | Groq | Free tier |
+
+**Memory is the binding constraint.** `api/server.py` loads
+sentence-transformers at module import, which is **~500 MB RSS before the app
+does anything**; real usage lands around 700 MB–1 GB. That rules out every
+512 MB free tier — Render free, Fly's default VM, Railway's smallest. Measured
+with `resource.getrusage` after `get_embedding_model()`.
+
+HuggingFace Spaces is the recommended target because it gives 16 GB on the free
+CPU tier, runs Docker (so `tesseract` and `poppler` install properly), and this
+repo already ships a `Dockerfile` on port 7860 plus
+`.github/workflows/sync-to-hf.yml` to auto-deploy on push to `main`.
+
+The Dockerfile bakes the embedding model into the image at build time — without
+that it downloads during startup, before uvicorn binds the port, which risks
+the platform's startup timeout on a cold boot.
+
+Copy `.env.deploy.example` for the full list of required variables. Three that
+are easy to get wrong:
+
+- **`SUPABASE_DB_URL`** — use the **session pooler** host
+  (`aws-0-<region>.pooler.supabase.com`), not `db.<ref>.supabase.co`. The
+  direct host is IPv6-only and many hosts cannot resolve it. Username is
+  `postgres.<ref>`, not `postgres`. URL-encode the password (`@` → `%40`).
+- **`CORS_ORIGINS`** — must exactly match the deployed frontend origin, scheme
+  included, no trailing slash, or the browser blocks every request.
+- **`PROCESS_CONCURRENCY=1`** — the workload is token-quota-bound; concurrency
+  produces 429s rather than throughput. See BENCHMARKS.md.
+
+The Arq worker is a second process and is **not** deployed on Spaces (one
+container per Space). The synchronous `POST /process` path is unaffected; only
+the `POST /invoices` accept-and-poll route needs a worker, and it is available
+via `docker compose` locally.
 
 ---
 

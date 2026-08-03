@@ -1,6 +1,6 @@
 FROM python:3.11-slim
 
-# System deps for PDF/DOCX/OCR parsing (same as apt.txt on Render).
+# System deps for PDF/DOCX/OCR parsing. Mirrors apt.txt.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr \
     poppler-utils \
@@ -20,10 +20,32 @@ COPY --chown=user requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
+# Bake the sentence-transformers model into the image.
+#
+# api/server.py calls get_embedding_model() at module import, so without this
+# the ~90MB model downloads from HuggingFace during startup, before uvicorn
+# binds the port. That risks tripping the platform's startup timeout on a cold
+# boot and makes every restart depend on hf.co being reachable. Downloading at
+# build time makes startup deterministic and offline-safe.
+ENV HF_HOME=/home/user/.cache/huggingface
+ENV SENTENCE_TRANSFORMERS_HOME=/home/user/.cache/huggingface
+RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
+
+# Chroma's telemetry client errors on every init due to a posthog version skew.
+# Disabled in the image so deploy logs stay readable.
+ENV ANONYMIZED_TELEMETRY=False
+ENV CHROMA_TELEMETRY=False
+
 # Copy the rest of the backend.
 COPY --chown=user . .
 
-# HF Spaces expects the app on port 7860.
+# HF Spaces expects 7860. Railway/Fly/Render inject $PORT instead, so default
+# to 7860 but honour PORT when set. Shell-form CMD is required for the variable
+# to expand — exec form would pass the literal string "${PORT:-7860}".
+ENV PORT=7860
 EXPOSE 7860
 
-CMD ["uvicorn", "api.server:app", "--host", "0.0.0.0", "--port", "7860"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
+    CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','7860')+'/health', timeout=4)" || exit 1
+
+CMD uvicorn api.server:app --host 0.0.0.0 --port ${PORT:-7860}
