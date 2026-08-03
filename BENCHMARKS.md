@@ -4,6 +4,30 @@ Every number here comes from an executed run. Raw per-call records are committed
 under `benchmarks/` (JSONL + CSV + environment capture) so any figure quoted
 below can be traced back to individual calls.
 
+---
+
+## Summary — the five headline results
+
+Corpus: 10 fixtures (5 PDF, 4 PNG scans, 1 DOCX), 287 KB. Apple M4 10-core,
+macOS 25.5.0, Python 3.11.14, Tesseract 5.5.3, Groq `llama-3.3-70b-versatile`
+free tier. 2026-08-03.
+
+| # | Claim | Measured | Verdict |
+|---|---|---|---|
+| 1 | Round-trip reduction | 4 → 3 Groq calls per invoice | Holds |
+| 2 | Cache on re-run | 44.85 s → 0.69 s, 29 → 0 LLM calls | Holds, **re-run only** |
+| 3 | Token spend on re-run | 20,375 → 0 tokens (−100%) | Holds, **re-run only** |
+| 4 | Concurrency 1 → 4 workers | **No speedup.** 4 workers failed 47% of calls | **Does not hold** |
+| 5 | 202-accept vs synchronous | ~0.1 ms p50 vs 1.81 s median | Holds |
+
+**Read #4 before quoting #2 or #3.** The three results are not independent: the
+cache wins big precisely because the workload is quota-bound, which is the same
+reason concurrency fails.
+
+**With ~10 fixtures, p95 is the max of a 10-element sample.** It is reported for
+completeness and is noise, not a percentile. Treat every p95 here as "worst
+observed."
+
 Reproduce with:
 
 ```
@@ -356,6 +380,28 @@ highest-value cache in the repo" was wrong by roughly two orders of magnitude.
 
 ---
 
+## Section 7 — request latency, synchronous vs 202-accept
+
+| Path | Client-visible latency |
+|---|---|
+| Synchronous (`POST /upload` + `POST /process`) | **1.81 s median**, 4.38 s mean per invoice |
+| Accept-and-poll (`POST /invoices` → 202) | **~0.1 ms p50**, 1.41 ms mean, 65.7 ms max (n=50) |
+
+The 202 path returns after persisting the blob and writing a job record; the
+pipeline runs on a worker. The measured figure above is the enqueue half only
+(Redis round-trip for the job record) — the blob upload is identical on both
+paths and would add the same constant to each.
+
+This is the one result where concurrency infrastructure paid off, and it is a
+**latency** win, not a throughput one: the client stops waiting, but the work
+still takes the same ~1.8 s and is still bounded by the same token quota. The
+honest bullet is "decoupled request latency from pipeline duration", not
+"made processing faster".
+
+The 65.7 ms max is a first-call connection setup, not steady state.
+
+---
+
 ## Method notes
 
 **Compute vs. backoff.** `LLM_Gateway.invoke` sleeps inside its retry loop on
@@ -374,6 +420,22 @@ nothing more.
 (subprocess spawn for Tesseract, import and page-cache costs elsewhere). See
 the correction above. Timings quoted as steady-state come from repeated calls
 within one process; first-call numbers are labelled as such.
+
+**Raw data.** Every run writes `benchmarks/<label>.jsonl` (one record per
+call), `<label>.csv` (flattened, same rows), and `<label>.env.json` (hardware,
+versions, git SHA, date). Labels referenced above: `baseline-parse`,
+`section3-agents`, `cache-cold`, `cache-warm`, `conc-1`, `conc-4-nolimit`,
+`conc-4-limited`.
+
+**What was never measured.** The full LangGraph path (`--full`) requires
+`SUPABASE_DB_URL`, which was not available. Everything above uses
+`--agents-only`, which drives the same agent functions in the same order but
+skips checkpointing, the HITL interrupt, the saver, and vector indexing. None
+of those make LLM calls, so the LLM figures are unaffected; the end-to-end
+wall clock of a real graph run will be somewhat higher than reported here.
+Arq worker throughput at 1 vs 4 replicas was likewise not measured — that
+needs the Docker stack up, and the Section 5 result makes it moot anyway,
+since the ceiling is the token quota rather than worker count.
 
 **Token accounting.** The extractor uses
 `with_structured_output(..., include_raw=True)` so token usage remains
