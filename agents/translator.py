@@ -16,6 +16,7 @@ from typing import List
 from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field
 
+import cache
 from graph_utils.instrumentation import timed_llm_invoke
 
 
@@ -107,6 +108,14 @@ def translation(text) -> dict:
     For a financial auditing tool, failing to a human is the safe direction.
     """
     prompt = f"{SYSTEM_PROMPT}\n\nInvoice line items:\n{text}"
+    return cache.get_or_compute(
+        cache.llm_key(_TRANSLATOR_MODEL, prompt),
+        lambda: _translate_uncached(prompt, text),
+        cache.TTL_LLM,
+    )
+
+
+def _translate_uncached(prompt: str, text) -> dict:
     try:
         envelope = timed_llm_invoke(
             _translator_structured, prompt, "translate.text",

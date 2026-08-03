@@ -29,6 +29,7 @@ from api import guardrails
 from api import storage as supastorage
 from graph import app as graph_app
 from graph import resumer
+import cache
 from graph_utils import instrumentation, mailbox_utils
 from graph_utils.embeddings import get_embedding_model
 from graph_utils.instrumentation import timed_llm_invoke
@@ -178,7 +179,7 @@ def _summarize_report(data: dict, source_name: str = "") -> dict:
 
 @app.get("/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "cache": cache.health()}
 
 
 def _to_float_safe(val) -> float:

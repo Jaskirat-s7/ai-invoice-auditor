@@ -204,6 +204,66 @@ round-trip count, and it is defensible because the failure mode is reproducible.
 
 ---
 
+## Section 4 — Redis cache-aside (measured)
+
+Redis 8 local, `maxmemory-policy allkeys-lru`. Cold run after `FLUSHDB`, warm
+run immediately after over the identical corpus. 10 fixtures, Apple M4.
+
+### Re-run scenario: cold vs warm
+
+| | cold | warm | change |
+|---|---:|---:|---|
+| Total wall clock | 44.85 s | **0.69 s** | 65× faster |
+| LLM calls | 29 | **0** | −100% |
+| Tokens | 20,375 | **0** | −100% |
+| OCR mean (png) | 0.1617 s | 0.0002 s | 808× faster |
+| pdf parse mean | 0.0207 s | 0.0042 s | 4.9× faster |
+| docx parse mean | 0.0176 s | 0.0002 s | 88× faster |
+
+Cache entries written: 39 (10 OCR + 29 LLM). Warm hit rate: **100%**.
+
+Output equivalence verified: parse output character counts identical on 10/10
+fixtures, and extracted vendor/total/confidence identical across both runs.
+
+### What this measurement is, and is not
+
+**It is a re-run benchmark.** Same 10 files, twice, back to back. The 100% hit
+rate is a property of that setup, not a prediction. In production the hit rate
+equals the rate at which identical bytes and identical prompts recur —
+reprocessing after a code change, retrying a failed batch, duplicate email
+attachments, demo replays. For a stream of genuinely new invoices the hit rate
+is approximately **zero** and this layer buys nothing.
+
+The honest claim is *"eliminates redundant recomputation on re-processing"*,
+not *"65× faster pipeline"*. Quoting 65× without the re-run qualifier would be
+straightforwardly misleading, and the first interviewer to ask "what's your
+production hit rate?" would expose it.
+
+**The 65× is dominated by LLM caching, not OCR.** Of the 44.16 s saved, ~43.9 s
+is skipped Groq calls and ~0.55 s is skipped parsing. This inverts the original
+plan's premise — see below.
+
+### Degradation with Redis down
+
+Stopped Redis mid-session and re-ran `read_invoice`:
+
+```
+cache.health(): {'enabled': True, 'connected': False}
+read_invoice png  with Redis DOWN: 0.149s, 213 chars, error=False
+read_invoice docx with Redis DOWN: 0.005s, 458 chars
+stats: {'hits': 0, 'misses': 2, 'errors': 1, 'sets': 0, 'hit_rate': 0.0}
+```
+
+Correct content returned, timing back to uncached baseline, no exception. A
+connection failure sets a 30 s retry-backoff so subsequent lookups do not each
+pay a connect timeout — without that, a Redis outage would turn into a latency
+*regression*, which is the opposite of the point.
+
+`CACHE_ENABLED=0` bypasses the layer entirely (verified: `enabled: False`,
+client never constructed), which is how the cold numbers above were isolated.
+
+---
+
 ## What the numbers say about the caching plan
 
 Parse cost per invoice: 0.011–0.196 s. End-to-end median per invoice: 1.81 s.
@@ -215,8 +275,12 @@ remove at most ~0.2 s from a ~1.8 s median invoice. That is real but small, and
 it is **not** "the highest-value cache in the repo" — caching the three
 temperature-0 LLM calls is worth roughly an order of magnitude more.
 
-Recording this before building the cache, because the plan's stated premise was
-the opposite and the measurement does not support it.
+This was written *before* the cache was built, and the Section 4 measurement
+confirmed it: of the 44.16 s saved on a warm re-run, **~43.9 s is skipped Groq
+calls and ~0.55 s is skipped parsing**. The OCR cache contributes about 1.2% of
+the benefit. It is still worth keeping — it is nearly free once the layer
+exists — but it is not the headline, and the plan's premise that it was "the
+highest-value cache in the repo" was wrong by roughly two orders of magnitude.
 
 ---
 

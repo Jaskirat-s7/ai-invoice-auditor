@@ -21,6 +21,7 @@ from typing import List
 from pydantic import BaseModel, Field
 from langchain_groq import ChatGroq
 
+import cache
 from graph_utils.instrumentation import timed_llm_invoke
 from graph_utils.readcontent import read_invoice
 
@@ -137,6 +138,16 @@ def _structure_content(text: str) -> dict:
     back in — usually one extra hop is enough for the model to self-correct.
     """
     prompt = f"{SYSTEM_PROMPT}\n\nDocument:\n{text}"
+    # temperature=0 -> deterministic enough to cache. Keyed on the exact
+    # prompt, so any change to SYSTEM_PROMPT or document text is a new key.
+    return cache.get_or_compute(
+        cache.llm_key(_EXTRACTOR_MODEL, prompt),
+        lambda: _structure_uncached(prompt),
+        cache.TTL_LLM,
+    )
+
+
+def _structure_uncached(prompt: str) -> dict:
     try:
         envelope = timed_llm_invoke(
             _extractor_structured, prompt, "extractor",

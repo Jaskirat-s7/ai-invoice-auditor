@@ -1,0 +1,10 @@
+{"kind": "parse", "invoice": "INV_DE_004", "branch": "pdf", "wall_s": 0.020220250000420492, "bytes_in": 24529, "chars_out": 549, "ok": true, "error": "", "ts": 1785757647.383871}
+{"kind": "parse", "invoice": "INV_DE_007", "branch": "docx", "wall_s": 0.0001851659981184639, "bytes_in": 37050, "chars_out": 458, "ok": true, "error": "", "ts": 1785757647.386554}
+{"kind": "parse", "invoice": "INV_EN_001", "branch": "pdf", "wall_s": 0.0001937080014613457, "bytes_in": 71725, "chars_out": 578, "ok": true, "error": "", "ts": 1785757647.388652}
+{"kind": "parse", "invoice": "INV_EN_002", "branch": "pdf", "wall_s": 0.000164333003340289, "bytes_in": 23109, "chars_out": 241, "ok": true, "error": "", "ts": 1785757647.3907049}
+{"kind": "parse", "invoice": "INV_EN_005_scan", "branch": "png", "wall_s": 0.00016158299695234746, "bytes_in": 35428, "chars_out": 213, "ok": true, "error": "", "ts": 1785757647.3927062}
+{"kind": "parse", "invoice": "INV_EN_006_malformed", "branch": "pdf", "wall_s": 0.00015541599714197218, "bytes_in": 24196, "chars_out": 415, "ok": true, "error": "", "ts": 1785757647.394689}
+{"kind": "parse", "invoice": "INV_EN_010_scan", "branch": "png", "wall_s": 0.00012970799434697255, "bytes_in": 15444, "chars_out": 359, "ok": true, "error": "", "ts": 1785757647.396886}
+{"kind": "parse", "invoice": "INV_ES_003", "branch": "pdf", "wall_s": 0.00016358299762941897, "bytes_in": 25218, "chars_out": 526, "ok": true, "error": "", "ts": 1785757647.398855}
+{"kind": "parse", "invoice": "INV_ES_009_scan", "branch": "png", "wall_s": 0.00015666599938413128, "bytes_in": 13001, "chars_out": 192, "ok": true, "error": "", "ts": 1785757647.400841}
+{"kind": "parse", "invoice": "INV_FR_008_scan", "branch": "png", "wall_s": 0.00015254199388436973, "bytes_in": 16893, "chars_out": 289, "ok": true, "error": "", "ts": 1785757647.402705}

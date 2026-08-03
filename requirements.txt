@@ -27,3 +27,4 @@ pypdf==5.1.0
 pdfplumber==0.11.4
 PyYAML==6.0.2
 apscheduler==3.10.4
+redis==5.2.1

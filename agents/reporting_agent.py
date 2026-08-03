@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 
+import cache
 from api import db as supadb
 from graph_utils.llm_gateway import LLM_Gateway
 
@@ -101,10 +102,6 @@ def decide_recommendation(invoice: dict, rules: dict) -> dict:
 
 
 def generate_human_readable_report(invoice: dict, system_report: dict) -> str:
-    # temperature=0: this summary is a deterministic restatement of fields we
-    # already computed, not creative writing. Sampling buys nothing and makes
-    # the output uncacheable.
-    llm = LLM_Gateway("reason", temperature=0)
     prompt = f"""
     Role: You generate concise financial-document summaries in natural language.
     Write a 2-3 line plain-English summary describing this invoice and why it
@@ -116,6 +113,19 @@ def generate_human_readable_report(invoice: dict, system_report: dict) -> str:
 
     Output:
     """
+    model = os.environ.get("GROQ_REASON_MODEL", "llama-3.3-70b-versatile")
+    return cache.get_or_compute(
+        cache.llm_key(model, prompt),
+        lambda: _human_report_uncached(prompt, system_report),
+        cache.TTL_LLM,
+    )
+
+
+def _human_report_uncached(prompt: str, system_report: dict) -> str:
+    # temperature=0: this summary is a deterministic restatement of fields we
+    # already computed, not creative writing. Sampling buys nothing and makes
+    # the output uncacheable.
+    llm = LLM_Gateway("reason", temperature=0)
     try:
         return llm.invoke(prompt, stage="reporting.human_report").strip()
     except Exception as e:
