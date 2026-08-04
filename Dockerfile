@@ -10,6 +10,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # HuggingFace Spaces requires a non-root user with uid 1000.
 RUN useradd -m -u 1000 user
+
+# Create the workdir *as root and chown it* before switching users. WORKDIR
+# creates missing directories owned by root even when USER is already set, so
+# relying on it leaves /home/user/app unwritable by `user`. api/server.py
+# creates docDB/, inbox/, outputs/errors/ at import time, so an unwritable
+# workdir crashes the process before uvicorn can bind the port.
+RUN mkdir -p /home/user/app && chown -R user:user /home/user
+
 USER user
 ENV PATH="/home/user/.local/bin:$PATH"
 ENV HOME=/home/user
